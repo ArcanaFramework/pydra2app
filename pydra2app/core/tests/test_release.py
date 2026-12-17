@@ -186,7 +186,7 @@ def test_make_check_registry_reuses_release_rules(
 
     result = CliRunner().invoke(
         make,
-        ["common:App", str(spec_path), "--check-registry"],
+        ["common", str(spec_path), "--check-registry"],
     )
 
     assert result.exit_code == 1

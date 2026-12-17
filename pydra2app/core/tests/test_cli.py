@@ -8,15 +8,20 @@ import tempfile
 from pathlib import Path
 import attrs
 import pytest
+import click
+import click.testing
+from click.testing import CliRunner
 import docker
-from pydra2app.core.image import App
+from pydra2app.core.image import App, BuildOptions
 
 from pydra2app.core.cli import (
     make,
     make_docs,
     bootstrap,
     split_pip_versions,
+    make_target_command,
 )
+import pydra2app.core.cli as cli_module
 import fileformats.extras.testing  # noqa: F401
 from frametree.core.utils import show_cli_trace
 
@@ -83,7 +88,7 @@ def test_deploy_make_cli(
     result = cli_runner(
         make,
         [
-            "common:App",
+            "common",
             str(spec_path),
             "--build-dir",
             str(build_dir),
@@ -128,7 +133,7 @@ def test_deploy_remake_cli(command_spec, local_docker_registry, cli_runner, run_
         result = cli_runner(
             make,
             [
-                "common:App",
+                "common",
                 str(spec_path),
                 "--build-dir",
                 str(build_dir),
@@ -492,3 +497,98 @@ def test_bootstrap(cli_runner: ty.Callable[..., ty.Any], work_dir: Path) -> None
 
     # Check that the YAML loads properly
     App.load(out_yaml)
+
+
+@attrs.define(frozen=True, kw_only=True)
+class _TestBuildOptions(BuildOptions):
+    flag: bool = attrs.field(default=False, metadata={"help": "a flag"})
+    count: int = attrs.field(default=0, metadata={"help": "a count"})
+    label: str = "default"
+
+    def __attrs_post_init__(self) -> None:
+        if self.count < 0:
+            raise ValueError("count must be non-negative")
+
+
+class _TestApp(App):
+    BUILD_OPTIONS = _TestBuildOptions
+
+
+def _invoke_test_target(
+    args: ty.List[str], monkeypatch: pytest.MonkeyPatch
+) -> ty.Tuple[click.testing.Result, ty.Dict[str, ty.Any]]:
+    """Invokes 'make' for a test target, capturing the arguments passed to the
+    implementation instead of building anything"""
+    captured: ty.Dict[str, ty.Any] = {}
+    monkeypatch.setattr(cli_module, "_make", lambda **kwargs: captured.update(kwargs))
+    group = click.Group(
+        "make",
+        commands=[make_target_command(_TestApp, "test", "for testing")],
+    )
+    return CliRunner().invoke(group, args), captured
+
+
+def test_make_target_build_options(tmp_path: Path, monkeypatch):
+    result, captured = _invoke_test_target(
+        ["test", str(tmp_path), "--flag", "--count", "3"], monkeypatch
+    )
+    assert result.exit_code == 0, show_cli_trace(result)
+    assert captured["target_cls"] is _TestApp
+    assert captured["build_options"] == _TestBuildOptions(flag=True, count=3)
+    assert captured["spec_path"] == tmp_path
+    assert "flag" not in captured
+
+
+def test_make_target_build_options_defaults(tmp_path: Path, monkeypatch):
+    result, captured = _invoke_test_target(["test", str(tmp_path)], monkeypatch)
+    assert result.exit_code == 0, show_cli_trace(result)
+    assert captured["build_options"] == _TestBuildOptions()
+
+
+def test_make_target_build_options_unrecognised(tmp_path: Path, monkeypatch):
+    result, captured = _invoke_test_target(
+        ["test", str(tmp_path), "--flg"], monkeypatch
+    )
+    assert result.exit_code == 2
+    assert "No such option '--flg'" in result.output
+    assert not captured
+
+
+def test_make_target_build_options_invalid(tmp_path: Path, monkeypatch):
+    result, captured = _invoke_test_target(
+        ["test", str(tmp_path), "--count", "-1"], monkeypatch
+    )
+    assert result.exit_code == 2
+    assert "count must be non-negative" in result.output
+    assert not captured
+
+
+def test_make_target_help(monkeypatch):
+    result, _ = _invoke_test_target(["test", "--help"], monkeypatch)
+    assert result.exit_code == 0, show_cli_trace(result)
+    assert "--flag / --no-flag" in result.output
+    assert "a count" in result.output
+    assert "--registry" in result.output
+
+
+def test_make_help_lists_targets():
+    result = CliRunner().invoke(make, ["--help"])
+    assert result.exit_code == 0, show_cli_trace(result)
+    assert "common" in result.output
+
+
+def test_common_target_has_no_build_options(tmp_path: Path):
+    result = CliRunner().invoke(make, ["common", str(tmp_path), "--flag"])
+    assert result.exit_code == 2
+    assert "No such option '--flag'" in result.output
+
+
+def test_build_options_to_cli_args():
+    assert _TestBuildOptions().to_cli_args() == []
+    assert _TestBuildOptions(flag=True, count=2, label="a b").to_cli_args() == [
+        "--flag",
+        "--count",
+        "2",
+        "--label",
+        "'a b'",
+    ]
