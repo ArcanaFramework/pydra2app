@@ -550,7 +550,7 @@ def test_make_target_build_options_unrecognised(tmp_path: Path, monkeypatch):
         ["test", str(tmp_path), "--flg"], monkeypatch
     )
     assert result.exit_code == 2
-    assert "No such option: '--flg'" in result.output
+    assert "No such option '--flg'" in result.output
     assert not captured
 
 
@@ -580,7 +580,7 @@ def test_make_help_lists_targets():
 def test_common_target_has_no_build_options(tmp_path: Path):
     result = CliRunner().invoke(make, ["common", str(tmp_path), "--flag"])
     assert result.exit_code == 2
-    assert "No such option: '--flag'" in result.output
+    assert "No such option '--flag'" in result.output
 
 
 def test_build_options_to_cli_args():
