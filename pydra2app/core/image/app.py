@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 import shutil
 import typing as ty
 import warnings
@@ -87,6 +88,42 @@ def commands_converter(klass: type[ContainerCommand]) -> ty.Any:
     return attrs.Converter(convert, takes_self=True)  # type: ignore[call-overload]
 
 
+@attrs.define(frozen=True, kw_only=True)
+class BuildOptions:
+    """Options that change how an app is built for a particular deployment target
+    (e.g. which features of the target platform it makes use of), rather than what the
+    app does, so they are kept out of the (target-neutral) spec and passed as options
+    of `pydra2app make <target>` instead.
+
+    Targets that support build options subclass this class, adding a field for each
+    option, with its help text in the "help" metadata of the field, and set it as the
+    `BUILD_OPTIONS` class attribute of their `App` subclass. A '--<name>/--no-<name>'
+    flag is added to `pydra2app make <target>` for boolean fields, and a
+    '--<name> <value>' option for others. The generic app has none.
+    """
+
+    def to_cli_args(self) -> ty.List[str]:
+        """The command-line arguments that set the options that differ from their
+        defaults, e.g. for passing them on to commands run within the image
+
+        Returns
+        -------
+        list[str]
+            the command-line arguments
+        """
+        args = []
+        for field in attrs.fields(type(self)):
+            value = getattr(self, field.name)
+            if value == field.default:
+                continue
+            opt_name = field.name.replace("_", "-")
+            if isinstance(value, bool):
+                args.append(f"--{opt_name}" if value else f"--no-{opt_name}")
+            else:
+                args.extend([f"--{opt_name}", shlex.quote(str(value))])
+        return args
+
+
 @attrs.define(kw_only=True)
 class App(P2AImage):
     """A container image that contains a command with specific inputs and outputs to run.
@@ -131,6 +168,9 @@ class App(P2AImage):
     """
 
     SUBPACKAGE = "deploy"
+    # The options of `pydra2app make <target>` that configure how the images are built
+    # for the target, overridden in the App subclasses of targets that take any
+    BUILD_OPTIONS = BuildOptions
 
     title: str
     license: ty.Optional[str] = attrs.field(

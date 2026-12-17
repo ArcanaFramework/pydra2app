@@ -9,6 +9,8 @@ from collections import defaultdict
 from importlib import import_module
 from traceback import format_exc
 import tempfile
+from copy import copy
+import attrs
 import click
 import yaml
 import docker
@@ -22,7 +24,7 @@ from frametree.core.serialize import (
 from frametree.core.packaging import submodules
 import pydra2app
 from pydra2app.core import __version__
-from pydra2app.core.image import Metapackage, App
+from pydra2app.core.image import Metapackage, App, BuildOptions
 from pydra2app.core.utils import (
     DOCKER_HUB,
 )
@@ -55,6 +57,65 @@ def split_pip_versions(packages: ty.List[str]) -> ty.Dict[str, ty.Optional[str]]
         )
         dct[name] = operator + version if version is not None else None
     return dct
+
+
+def build_option_params(options_cls: ty.Type[BuildOptions]) -> ty.List[click.Option]:
+    """Creates a command-line option for each field of a target's build options, a
+    '--<name>/--no-<name>' flag for boolean fields and a '--<name> <value>' option
+    otherwise, with the help text taken from the "help" metadata of the field"""
+    attrs.resolve_types(options_cls)
+    params = []
+    for field in attrs.fields(options_cls):
+        opt_name = field.name.replace("_", "-")
+        help = field.metadata.get("help")
+        if field.type is bool:
+            params.append(
+                click.Option(
+                    [f"--{opt_name}/--no-{opt_name}", field.name],
+                    default=field.default,
+                    show_default=True,
+                    help=help,
+                )
+            )
+        else:
+            params.append(
+                click.Option(
+                    [f"--{opt_name}", field.name],
+                    type=field.type if field.type in (int, float, str) else str,
+                    default=field.default,
+                    show_default=True,
+                    help=help,
+                )
+            )
+    return params
+
+
+def build_option_flags(
+    options_cls: ty.Type[BuildOptions],
+) -> ty.Callable[[ty.Callable[..., ty.Any]], ty.Callable[..., ty.Any]]:
+    """Decorator that adds the command-line options of a target's build options (see
+    `build_option_params`) to a click command, to be collected into the options
+    object with `pop_build_options`"""
+
+    def decorator(f: ty.Callable[..., ty.Any]) -> ty.Callable[..., ty.Any]:
+        for param in reversed(build_option_params(options_cls)):
+            click.decorators._param_memo(f, param)
+        return f
+
+    return decorator
+
+
+def pop_build_options(
+    options_cls: ty.Type[BuildOptions], kwargs: ty.Dict[str, ty.Any]
+) -> BuildOptions:
+    """Pops the values of the build options added by `build_option_flags` out of the
+    keyword arguments of a click command and creates the build options from them"""
+    values = {f.name: kwargs.pop(f.name) for f in attrs.fields(options_cls)}
+    try:
+        return options_cls(**values)
+    except (ValueError, TypeError) as e:
+        # attrs validators raise TypeErrors with the message as the first argument
+        raise click.UsageError(str(e.args[0] if e.args else e)) from e
 
 
 # Define the base CLI entrypoint
@@ -215,20 +276,74 @@ def plan_builds(
     click.echo(json.dumps(planned, indent=2))
 
 
-@cli.command(
+@cli.group(
     name="make",
-    help="""Construct and build a docker image containing a pipeline to be run on data
-stored in a data repository or structure (e.g. XNAT Container Service Pipeline or BIDS App)
+    help="""Construct and build docker images containing pipelines to be run on data
+stored in a data repository or structure (e.g. XNAT Container Service Pipeline)
 
-TARGET is the type of image to build. For standard images just the pydra2app
-sub-package is required (e.g. 'xnat' or 'common'). However, specific App subclasses can
-be specified using <module-path>:<app-class-name> format, e.g. pydra2app.xnat:XnatApp
+TARGET is the platform to build the images for, the options of which can be listed
+with 'pydra2app make <target> --help'
+""",
+    subcommand_metavar="TARGET SPEC_PATH [ARGS]...",
+)
+def make() -> None:
+    return None
+
+
+MAKE_TARGET_HELP = """Construct and build docker images containing pipelines to be run
+{description}
 
 SPEC_PATH is the file system path to the specification to build, or directory
 containing multiple specifications
-""",
-)
-@click.argument("target", type=str)
+"""
+
+
+def make_target_command(
+    target_cls: ty.Type[App], name: str, description: str
+) -> click.Command:
+    """Creates the 'pydra2app make <target>' command for a target, which takes the
+    options shared by all targets and the build options of the target
+
+    Parameters
+    ----------
+    target_cls : type[App]
+        the App subclass of the target
+    name : str
+        the name of the target subcommand
+    description : str
+        the end of the first sentence of the help, describing where the pipelines run,
+        e.g. "in the XNAT container service"
+
+    Returns
+    -------
+    click.Command
+        the command, to be added to the `make` group
+    """
+    shared_params = [copy(p) for p in MAKE_SHARED_PARAMS]
+    target_params: ty.List[click.Parameter] = list(
+        build_option_params(target_cls.BUILD_OPTIONS)
+    )
+    shared_names = {p.name for p in shared_params}
+    clashes = [p.name for p in target_params if p.name in shared_names]
+    if clashes:
+        raise RuntimeError(
+            f"Build options of {target_cls} clash with the options of all targets: "
+            f"{clashes}"
+        )
+
+    def callback(**kwargs: ty.Any) -> None:
+        build_options = pop_build_options(target_cls.BUILD_OPTIONS, kwargs)
+        _make(target_cls=target_cls, build_options=build_options, **kwargs)
+
+    return click.Command(
+        name,
+        params=shared_params + target_params,
+        callback=callback,
+        help=MAKE_TARGET_HELP.format(description=description),
+        short_help=f"Build images of pipelines to be run {description}",
+    )
+
+
 @click.argument("spec_path", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--registry",
@@ -443,8 +558,9 @@ containing multiple specifications
     ),
     envvar="P2A_ACCESS_TOKEN",
 )
-def make(
-    target: str,
+def _make(
+    target_cls: ty.Type[App],
+    build_options: BuildOptions,
     spec_path: Path,
     registry: str,
     release: ty.Optional[ty.Tuple[str, str]],
@@ -532,8 +648,6 @@ def make(
 
     temp_dir = tempfile.mkdtemp()
 
-    target_cls: App = ClassResolver(App, package=PACKAGE_NAME)(target)
-
     dc = docker.from_env()
 
     if docker_user is not None:
@@ -617,6 +731,7 @@ def make(
                 no_cache=clean_up,
                 stream_logs=stream_logs,
                 reference=image_reference,
+                build_options=build_options,
             )
         except Exception:
             if raise_errors:
@@ -747,6 +862,18 @@ def make(
         sys.exit(1)
 
 
+# The options of 'pydra2app make <target>' shared by all targets, which are attached to
+# the `_make` implementation by their decorators
+MAKE_SHARED_PARAMS: ty.List[click.Parameter] = list(
+    reversed(_make.__click_params__)  # type: ignore[attr-defined]
+)
+
+
+make.add_command(
+    make_target_command(App, "common", "on any platform (i.e. generic apps)"),
+)
+
+
 @cli.command(
     name="list-images",
     help="""Walk through the specification paths and list tags of the images
@@ -767,9 +894,7 @@ def list_images(spec_root: Path, registry: str) -> None:
     if isinstance(spec_root, bytes):  # FIXME: This shouldn't be necessary
         spec_root = Path(spec_root.decode("utf-8"))
 
-    for image_spec in App.load_tree(
-        spec_root, registry=registry, allow_deferred=True
-    ):
+    for image_spec in App.load_tree(spec_root, registry=registry, allow_deferred=True):
         click.echo(image_spec.reference)
 
 

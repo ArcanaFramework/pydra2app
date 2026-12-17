@@ -149,6 +149,22 @@ to the specification root, repeat ``--spec``. Extensions may be omitted:
 
 
 
+Build options
+-------------
+
+Specs describe what a pipeline does, and are independent of the platform it is
+deployed to. Settings that only change how the images are built for a particular
+target, such as whether XNAT stores the outputs in assessors, are instead options of
+the target's ``make`` subcommand, and apply to every image built by the call:
+
+.. code-block:: console
+
+    $ pydra2app make xnat 'config-root-dir' --assessor-outputs
+
+The targets that are installed are listed by ``pydra2app make --help``, and the
+options of each by ``pydra2app make <target> --help``. Build options aren't saved
+in the spec copied into the image.
+
 Publication metadata
 --------------------
 

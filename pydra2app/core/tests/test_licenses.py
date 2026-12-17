@@ -52,7 +52,7 @@ def test_buildtime_license(
     result = cli_runner(
         make,
         args=[
-            "common:App",
+            "common",
             str(spec_path),
             "--spec-root",
             str(spec_path.parent),
